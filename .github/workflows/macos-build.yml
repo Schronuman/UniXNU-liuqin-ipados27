@@ -157,15 +157,19 @@ jobs:
 
           # Smoke-test the wrapper on a real Mach-O object.
           cat > /tmp/llvm-objcopy-test.cpp <<'CPP'
-          struct Init { Init(); };
-          Init global_init;
-          Init::Init() {}
+          int init_value();
+          int global_value = init_value();
+          int init_value() { return 1; }
           CPP
-          xcrun clang++ -c -o /tmp/llvm-objcopy-test.o /tmp/llvm-objcopy-test.cpp
-          SYM="$("$LLVM_PREFIX/bin/llvm-nm" --defined-only /tmp/llvm-objcopy-test.o | awk '$3 ~ /__GLOBAL__sub_I_/ {print $3; exit}')"
-          test -n "$SYM"
+          xcrun clang++ -O0 -c -o /tmp/llvm-objcopy-test.o /tmp/llvm-objcopy-test.cpp
+          "$LLVM_PREFIX/bin/llvm-nm" -P --defined-only /tmp/llvm-objcopy-test.o | tee /tmp/llvm-objcopy-test.nm
+          SYM="$(awk '$1 ~ /__GLOBAL__sub_I_/ {print $1; exit}' /tmp/llvm-objcopy-test.nm)"
+          echo "objcopy self-test symbol: $SYM"
+          test -n "$SYM" || { echo "no __GLOBAL__sub_I_ symbol in test object"; exit 1; }
           "$LLVM_PREFIX/bin/llvm-objcopy" --remove-section=__DATA,__mod_init_func --globalize-symbol="$SYM" /tmp/llvm-objcopy-test.o /tmp/llvm-objcopy-test.late.o
-          TYPE="$("$LLVM_PREFIX/bin/llvm-nm" --defined-only /tmp/llvm-objcopy-test.late.o | awk -v s="$SYM" '$3 == s {print $2; exit}')"
+          "$LLVM_PREFIX/bin/llvm-nm" -P --defined-only /tmp/llvm-objcopy-test.late.o | tee /tmp/llvm-objcopy-test.late.nm
+          TYPE="$(awk -v s="$SYM" '$1 == s {print $2; exit}' /tmp/llvm-objcopy-test.late.nm)"
+          echo "objcopy self-test symbol type after wrapper: $TYPE"
           test "$TYPE" = "T"
 
           # The remaining host tools are source-built on x86_64 macOS, so run
