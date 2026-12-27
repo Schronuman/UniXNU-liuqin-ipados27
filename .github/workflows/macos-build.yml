@@ -22,7 +22,9 @@ on:
         type: choice
         options:
           - macos-15
+          - macos-15-intel
           - macos-26
+          - macos-26-intel
 
 permissions:
   contents: read
