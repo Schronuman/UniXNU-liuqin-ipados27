@@ -129,9 +129,41 @@ jobs:
 
       - name: Install host tools
         run: |
-          brew install llvm lld mtools dtc nasm glslang bison shaderc spirv-tools blacktop/tap/ipsw
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          # macos-15-intel has no prebuilt Homebrew bottles for current llvm/lld;
+          # those formulas would be built from source for hours. The runner image
+          # already ships Homebrew llvm@18 (which includes lld), so expose it
+          # under the llvm/lld prefixes the build scripts expect.
+          brew install mtools dtc nasm glslang bison shaderc spirv-tools blacktop/tap/ipsw
+
+          LLVM_PREFIX="$(brew --prefix llvm@18)"
+          test -x "$LLVM_PREFIX/bin/clang"
+          test -x "$LLVM_PREFIX/bin/lld-link"
+          test -x "$LLVM_PREFIX/bin/llvm-objcopy"
+          test -x "$LLVM_PREFIX/bin/llvm-config"
+          "$LLVM_PREFIX/bin/clang" --version
+          "$LLVM_PREFIX/bin/llvm-config" --version
+
+          BREW_PREFIX="$(brew --prefix)"
+          mkdir -p "$BREW_PREFIX/opt" 2>/dev/null || sudo mkdir -p "$BREW_PREFIX/opt"
+          ln -sfn "$LLVM_PREFIX" "$BREW_PREFIX/opt/llvm" 2>/dev/null || sudo ln -sfn "$LLVM_PREFIX" "$BREW_PREFIX/opt/llvm"
+          ln -sfn "$LLVM_PREFIX" "$BREW_PREFIX/opt/lld" 2>/dev/null || sudo ln -sfn "$LLVM_PREFIX" "$BREW_PREFIX/opt/lld"
+
+          # Some device scripts call `brew --prefix llvm` directly. Intercept
+          # only those queries; all other brew calls pass through.
+          REAL_BREW="$(command -v brew)"
+          mkdir -p "$HOME/.dsh-bin"
+          cat > "$HOME/.dsh-bin/brew" <<EOF
+          #!/bin/bash
+          if [ "\$1" = "--prefix" ] && { [ "\$2" = "llvm" ] || [ "\$2" = "lld" ]; }; then
+            echo "$LLVM_PREFIX"
+            exit 0
+          fi
+          exec "$REAL_BREW" "\$@"
+          EOF
+          chmod +x "$HOME/.dsh-bin/brew"
+          PATH="$HOME/.dsh-bin:$PATH" brew --prefix llvm
+          echo "$HOME/.dsh-bin" >> "$GITHUB_PATH"
+          echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
