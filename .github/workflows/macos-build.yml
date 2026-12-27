@@ -94,6 +94,33 @@ jobs:
             git -C drivers/AdrenoMetal apply "$patch"
           done
 
+      - name: Install LLVM 23 llvm-as for metal2vulkan AIR fixtures
+        run: |
+          # LLVM 18 cannot parse the LLVM 20+ captures attribute used by the
+          # metal2vulkan AIR fixtures; the bridge builder requires LLVM 21+.
+          mkdir -p /tmp/micromamba
+          curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xvj -C /tmp/micromamba bin/micromamba
+          MAMBA_ROOT_PREFIX="$HOME/.mamba" /tmp/micromamba/bin/micromamba create -y --override-channels -c conda-forge -p "$HOME/llvm23" llvm-tools-23=23.1.7
+          "$HOME/llvm23/bin/llvm-as-23" --version
+
+          mkdir -p "$HOME/.dsh-bin"
+          cat > "$HOME/.dsh-bin/llvm-as" <<'EOF'
+          #!/bin/bash
+          export DYLD_FALLBACK_LIBRARY_PATH="$HOME/llvm23/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
+          exec "$HOME/llvm23/bin/llvm-as-23" "$@"
+          EOF
+          chmod +x "$HOME/.dsh-bin/llvm-as"
+          echo "$HOME/.dsh-bin" >> "$GITHUB_PATH"
+
+          # Smoke-test the actual fixtures the AdrenoMetal bridge assembles.
+          mkdir -p /tmp/air-self-test
+          "$HOME/.dsh-bin/llvm-as" -o /tmp/air-self-test/runtime_examples.air "$GITHUB_WORKSPACE/device/.github/scripts/fixtures/runtime_examples.ll"
+          "$HOME/.dsh-bin/llvm-as" -o /tmp/air-self-test/function_constant.air "$GITHUB_WORKSPACE/device/.github/scripts/fixtures/kernel_function_constant_gate_fold.ll"
+          "$HOME/.dsh-bin/llvm-as" -o /tmp/air-self-test/scanout_convert.air "$GITHUB_WORKSPACE/UniXNU/drivers/AdrenoMetal/shaders/scanout_convert.ll"
+          test -s /tmp/air-self-test/runtime_examples.air
+          test -s /tmp/air-self-test/function_constant.air
+          test -s /tmp/air-self-test/scanout_convert.air
+
       - name: Check out UniXNU/uefi-sheng
         if: ${{ inputs.steps == 'full' || inputs.steps == '' }}
         uses: actions/checkout@v4
@@ -371,6 +398,7 @@ jobs:
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
         run: |
+          export PATH="$HOME/.dsh-bin:$PATH"
           EXTRA_ARGS=()
           CACHE_DIR="build/liuqin-runtime-cache"
           TREE_DIR="out/liuqin/ipados-27.0.1-24A446/liuqin_ipados27/tree"
