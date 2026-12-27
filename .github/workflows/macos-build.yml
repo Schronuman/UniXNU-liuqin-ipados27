@@ -166,11 +166,14 @@ jobs:
           SYM="$(awk '$1 ~ /__GLOBAL__sub_I_/ {print $1; exit}' /tmp/llvm-objcopy-test.nm)"
           echo "objcopy self-test symbol: $SYM"
           test -n "$SYM" || { echo "no __GLOBAL__sub_I_ symbol in test object"; exit 1; }
+          TYPE_BEFORE="$(awk -v s="$SYM" '$1 == s {print $2; exit}' /tmp/llvm-objcopy-test.nm)"
+          echo "objcopy self-test symbol type before wrapper: $TYPE_BEFORE"
+          case "$TYPE_BEFORE" in [a-z]*) ;; *) echo "self-test symbol was not local: $TYPE_BEFORE"; exit 1;; esac
           "$LLVM_PREFIX/bin/llvm-objcopy" --remove-section=__DATA,__mod_init_func --globalize-symbol="$SYM" /tmp/llvm-objcopy-test.o /tmp/llvm-objcopy-test.late.o
           "$LLVM_PREFIX/bin/llvm-nm" -P --defined-only /tmp/llvm-objcopy-test.late.o | tee /tmp/llvm-objcopy-test.late.nm
-          TYPE="$(awk -v s="$SYM" '$1 == s {print $2; exit}' /tmp/llvm-objcopy-test.late.nm)"
-          echo "objcopy self-test symbol type after wrapper: $TYPE"
-          test "$TYPE" = "T"
+          TYPE_AFTER="$(awk -v s="$SYM" '$1 == s {print $2; exit}' /tmp/llvm-objcopy-test.late.nm)"
+          echo "objcopy self-test symbol type after wrapper: $TYPE_AFTER"
+          case "$TYPE_AFTER" in [A-Z]*) ;; *) echo "symbol was not globalized: $TYPE_AFTER"; exit 1;; esac
 
           # The remaining host tools are source-built on x86_64 macOS, so run
           # them only after the cheap LLVM 18 compatibility smoke test.
