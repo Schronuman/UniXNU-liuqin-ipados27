@@ -94,13 +94,15 @@ jobs:
             git -C drivers/AdrenoMetal apply "$patch"
           done
 
-      - name: Install LLVM 23 llvm-as for metal2vulkan AIR fixtures
+      - name: Install LLVM 23 llvm-as and lld 20.1.8 for AIR/UEFI
         run: |
           # LLVM 18 cannot parse the LLVM 20+ captures attribute used by the
           # metal2vulkan AIR fixtures; the bridge builder requires LLVM 21+.
+          # The macos-26-intel image has Homebrew llvm@20 but no lld-link, so
+          # also install LLD 20.1.8 to match that image's clang.
           mkdir -p /tmp/micromamba
           curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xvj -C /tmp/micromamba bin/micromamba
-          MAMBA_ROOT_PREFIX="$HOME/.mamba" /tmp/micromamba/bin/micromamba create -y --override-channels -c conda-forge -p "$HOME/llvm23" llvm-tools-23=23.1.7
+          MAMBA_ROOT_PREFIX="$HOME/.mamba" /tmp/micromamba/bin/micromamba create -y --override-channels -c conda-forge -p "$HOME/llvm23" llvm-tools-23=23.1.7 lld=20.1.8
           "$HOME/llvm23/bin/llvm-as-23" --version
 
           mkdir -p "$HOME/.dsh-bin"
@@ -157,12 +159,13 @@ jobs:
       - name: Install host tools
         run: |
           # The runner images ship a keg-only Homebrew LLVM: llvm@18 on
-          # macos-15-intel and llvm@20 on macos-26-intel. Pick whichever
-          # installed prefix has the full clang/lld/llvm-objcopy toolset.
+          # macos-15-intel (which bundles lld-link) and llvm@20 on
+          # macos-26-intel (which does not). Pick the installed prefix for the
+          # core tools; lld-link is selected separately below.
           for formula in llvm@18 llvm@20 llvm@21 llvm@19; do
             candidate="$(brew --prefix "$formula" 2>/dev/null || true)"
             if [ -n "$candidate" ]; then
-              echo "LLVM candidate $formula at $candidate: $(for tool in clang lld-link llvm-objcopy llvm-config; do [ -x "$candidate/bin/$tool" ] && printf '%s ' "$tool"; done)"
+              echo "LLVM candidate $formula at $candidate: $(for tool in clang lld-link llvm-objcopy llvm-nm llvm-config llvm-lib llvm-rc; do [ -x "$candidate/bin/$tool" ] && printf '%s ' "$tool"; done)"
             else
               echo "LLVM candidate $formula: not installed"
             fi
@@ -173,9 +176,11 @@ jobs:
             candidate="$(brew --prefix "$formula" 2>/dev/null || true)"
             if [ -n "$candidate" ] \
                && [ -x "$candidate/bin/clang" ] \
-               && [ -x "$candidate/bin/lld-link" ] \
                && [ -x "$candidate/bin/llvm-objcopy" ] \
-               && [ -x "$candidate/bin/llvm-config" ]; then
+               && [ -x "$candidate/bin/llvm-nm" ] \
+               && [ -x "$candidate/bin/llvm-config" ] \
+               && [ -x "$candidate/bin/llvm-lib" ] \
+               && [ -x "$candidate/bin/llvm-rc" ]; then
               LLVM_FORMULA="$formula"
               LLVM_PREFIX="$candidate"
               break
@@ -183,21 +188,35 @@ jobs:
           done
           test -n "$LLVM_PREFIX"
           echo "Using Homebrew $LLVM_FORMULA from $LLVM_PREFIX"
+          if [ -x "$LLVM_PREFIX/bin/lld-link" ]; then
+            LLD_PREFIX="$LLVM_PREFIX"
+          elif [ -x "$HOME/llvm23/bin/lld-link" ]; then
+            LLD_PREFIX="$HOME/llvm23"
+          else
+            echo "No lld-link found in $LLVM_PREFIX/bin or $HOME/llvm23/bin"
+            exit 1
+          fi
+          echo "Using lld-link from $LLD_PREFIX"
           test -x "$LLVM_PREFIX/bin/clang"
-          test -x "$LLVM_PREFIX/bin/lld-link"
+          test -x "$LLD_PREFIX/bin/lld-link"
           test -x "$LLVM_PREFIX/bin/llvm-objcopy"
+          test -x "$LLVM_PREFIX/bin/llvm-nm"
           test -x "$LLVM_PREFIX/bin/llvm-config"
+          test -x "$LLVM_PREFIX/bin/llvm-lib"
+          test -x "$LLVM_PREFIX/bin/llvm-rc"
           "$LLVM_PREFIX/bin/clang" --version
+          "$LLD_PREFIX/bin/lld-link" --version
           "$LLVM_PREFIX/bin/llvm-config" --version
 
           BREW_PREFIX="$(brew --prefix)"
           mkdir -p "$BREW_PREFIX/opt" 2>/dev/null || sudo mkdir -p "$BREW_PREFIX/opt"
           ln -sfn "$LLVM_PREFIX" "$BREW_PREFIX/opt/llvm" 2>/dev/null || sudo ln -sfn "$LLVM_PREFIX" "$BREW_PREFIX/opt/llvm"
-          ln -sfn "$LLVM_PREFIX" "$BREW_PREFIX/opt/lld" 2>/dev/null || sudo ln -sfn "$LLVM_PREFIX" "$BREW_PREFIX/opt/lld"
+          ln -sfn "$LLD_PREFIX" "$BREW_PREFIX/opt/lld" 2>/dev/null || sudo ln -sfn "$LLD_PREFIX" "$BREW_PREFIX/opt/lld"
 
-          # LLVM 18's Mach-O llvm-objcopy implements --remove-section but not
-          # --globalize-symbol (added for Mach-O in LLVM 20). Install a wrapper
-          # that runs the real binary and sets the N_EXT bit afterwards.
+          # Older LLVM's Mach-O llvm-objcopy implements --remove-section but
+          # not --globalize-symbol (added for Mach-O in LLVM 20). Install a
+          # wrapper that runs the real binary and sets the N_EXT bit; harmless
+          # on LLVM 20 too.
           if [ ! -e "$LLVM_PREFIX/bin/llvm-objcopy.real" ]; then
             mv "$LLVM_PREFIX/bin/llvm-objcopy" "$LLVM_PREFIX/bin/llvm-objcopy.real" 2>/dev/null || sudo mv "$LLVM_PREFIX/bin/llvm-objcopy" "$LLVM_PREFIX/bin/llvm-objcopy.real"
           fi
@@ -225,7 +244,7 @@ jobs:
           case "$TYPE_AFTER" in [A-Z]*) ;; *) echo "symbol was not globalized: $TYPE_AFTER"; exit 1;; esac
 
           # The remaining host tools are source-built on x86_64 macOS, so run
-          # them only after the cheap LLVM 18 compatibility smoke test.
+          # them only after the cheap LLVM compatibility smoke test.
           brew install mtools dtc nasm glslang bison shaderc spirv-tools blacktop/tap/ipsw
 
           # Some device scripts call `brew --prefix llvm` directly. Intercept
@@ -234,7 +253,11 @@ jobs:
           mkdir -p "$HOME/.dsh-bin"
           cat > "$HOME/.dsh-bin/brew" <<EOF
           #!/bin/bash
-          if [ "\$1" = "--prefix" ] && { [ "\$2" = "llvm" ] || [ "\$2" = "lld" ]; }; then
+          if [ "\$1" = "--prefix" ] && [ "\$2" = "lld" ]; then
+            echo "$LLD_PREFIX"
+            exit 0
+          fi
+          if [ "\$1" = "--prefix" ] && [ "\$2" = "llvm" ]; then
             echo "$LLVM_PREFIX"
             exit 0
           fi
@@ -244,6 +267,7 @@ jobs:
           PATH="$HOME/.dsh-bin:$PATH" brew --prefix llvm
           echo "$HOME/.dsh-bin" >> "$GITHUB_PATH"
           echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+          echo "$LLD_PREFIX/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
