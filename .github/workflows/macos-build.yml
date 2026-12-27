@@ -133,8 +133,6 @@ jobs:
           # those formulas would be built from source for hours. The runner image
           # already ships Homebrew llvm@18 (which includes lld), so expose it
           # under the llvm/lld prefixes the build scripts expect.
-          brew install mtools dtc nasm glslang bison shaderc spirv-tools blacktop/tap/ipsw
-
           LLVM_PREFIX="$(brew --prefix llvm@18)"
           test -x "$LLVM_PREFIX/bin/clang"
           test -x "$LLVM_PREFIX/bin/lld-link"
@@ -169,6 +167,10 @@ jobs:
           "$LLVM_PREFIX/bin/llvm-objcopy" --remove-section=__DATA,__mod_init_func --globalize-symbol="$SYM" /tmp/llvm-objcopy-test.o /tmp/llvm-objcopy-test.late.o
           TYPE="$("$LLVM_PREFIX/bin/llvm-nm" --defined-only /tmp/llvm-objcopy-test.late.o | awk -v s="$SYM" '$3 == s {print $2; exit}')"
           test "$TYPE" = "T"
+
+          # The remaining host tools are source-built on x86_64 macOS, so run
+          # them only after the cheap LLVM 18 compatibility smoke test.
+          brew install mtools dtc nasm glslang bison shaderc spirv-tools blacktop/tap/ipsw
 
           # Some device scripts call `brew --prefix llvm` directly. Intercept
           # only those queries; all other brew calls pass through.
