@@ -102,7 +102,8 @@ jobs:
           # also install LLD 20.1.8 to match that image's clang.
           mkdir -p /tmp/micromamba
           curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xvj -C /tmp/micromamba bin/micromamba
-          MAMBA_ROOT_PREFIX="$HOME/.mamba" /tmp/micromamba/bin/micromamba create -y --override-channels -c conda-forge -p "$HOME/llvm23" llvm-tools-23=23.1.7 lld=20.1.8
+          MAMBA_ROOT_PREFIX="$HOME/.mamba" /tmp/micromamba/bin/micromamba create -y --override-channels -c conda-forge -p "$HOME/llvm23" llvm-tools-23=23.1.7
+          MAMBA_ROOT_PREFIX="$HOME/.mamba" /tmp/micromamba/bin/micromamba create -y --override-channels -c conda-forge -p "$HOME/lld20" lld=20.1.8
           "$HOME/llvm23/bin/llvm-as-23" --version
 
           mkdir -p "$HOME/.dsh-bin"
@@ -190,10 +191,10 @@ jobs:
           echo "Using Homebrew $LLVM_FORMULA from $LLVM_PREFIX"
           if [ -x "$LLVM_PREFIX/bin/lld-link" ]; then
             LLD_PREFIX="$LLVM_PREFIX"
-          elif [ -x "$HOME/llvm23/bin/lld-link" ]; then
-            LLD_PREFIX="$HOME/llvm23"
+          elif [ -x "$HOME/lld20/bin/lld-link" ]; then
+            LLD_PREFIX="$HOME/lld20"
           else
-            echo "No lld-link found in $LLVM_PREFIX/bin or $HOME/llvm23/bin"
+            echo "No lld-link found in $LLVM_PREFIX/bin or $HOME/lld20/bin"
             exit 1
           fi
           echo "Using lld-link from $LLD_PREFIX"
