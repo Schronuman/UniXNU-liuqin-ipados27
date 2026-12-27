@@ -148,6 +148,28 @@ jobs:
           ln -sfn "$LLVM_PREFIX" "$BREW_PREFIX/opt/llvm" 2>/dev/null || sudo ln -sfn "$LLVM_PREFIX" "$BREW_PREFIX/opt/llvm"
           ln -sfn "$LLVM_PREFIX" "$BREW_PREFIX/opt/lld" 2>/dev/null || sudo ln -sfn "$LLVM_PREFIX" "$BREW_PREFIX/opt/lld"
 
+          # LLVM 18's Mach-O llvm-objcopy implements --remove-section but not
+          # --globalize-symbol (added for Mach-O in LLVM 20). Install a wrapper
+          # that runs the real binary and sets the N_EXT bit afterwards.
+          if [ ! -e "$LLVM_PREFIX/bin/llvm-objcopy.real" ]; then
+            mv "$LLVM_PREFIX/bin/llvm-objcopy" "$LLVM_PREFIX/bin/llvm-objcopy.real" 2>/dev/null || sudo mv "$LLVM_PREFIX/bin/llvm-objcopy" "$LLVM_PREFIX/bin/llvm-objcopy.real"
+          fi
+          cp "$GITHUB_WORKSPACE/device/.github/scripts/llvm-objcopy-wrapper.py" "$LLVM_PREFIX/bin/llvm-objcopy" 2>/dev/null || sudo cp "$GITHUB_WORKSPACE/device/.github/scripts/llvm-objcopy-wrapper.py" "$LLVM_PREFIX/bin/llvm-objcopy"
+          chmod +x "$LLVM_PREFIX/bin/llvm-objcopy"
+
+          # Smoke-test the wrapper on a real Mach-O object.
+          cat > /tmp/llvm-objcopy-test.cpp <<'CPP'
+          struct Init { Init(); };
+          Init global_init;
+          Init::Init() {}
+          CPP
+          xcrun clang++ -c -o /tmp/llvm-objcopy-test.o /tmp/llvm-objcopy-test.cpp
+          SYM="$("$LLVM_PREFIX/bin/llvm-nm" --defined-only /tmp/llvm-objcopy-test.o | awk '$3 ~ /__GLOBAL__sub_I_/ {print $3; exit}')"
+          test -n "$SYM"
+          "$LLVM_PREFIX/bin/llvm-objcopy" --remove-section=__DATA,__mod_init_func --globalize-symbol="$SYM" /tmp/llvm-objcopy-test.o /tmp/llvm-objcopy-test.late.o
+          TYPE="$("$LLVM_PREFIX/bin/llvm-nm" --defined-only /tmp/llvm-objcopy-test.late.o | awk -v s="$SYM" '$3 == s {print $2; exit}')"
+          test "$TYPE" = "T"
+
           # Some device scripts call `brew --prefix llvm` directly. Intercept
           # only those queries; all other brew calls pass through.
           REAL_BREW="$(command -v brew)"
