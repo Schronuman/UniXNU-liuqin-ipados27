@@ -156,11 +156,33 @@ jobs:
 
       - name: Install host tools
         run: |
-          # macos-15-intel has no prebuilt Homebrew bottles for current llvm/lld;
-          # those formulas would be built from source for hours. The runner image
-          # already ships Homebrew llvm@18 (which includes lld), so expose it
-          # under the llvm/lld prefixes the build scripts expect.
-          LLVM_PREFIX="$(brew --prefix llvm@18)"
+          # The runner images ship a keg-only Homebrew LLVM: llvm@18 on
+          # macos-15-intel and llvm@20 on macos-26-intel. Pick whichever
+          # installed prefix has the full clang/lld/llvm-objcopy toolset.
+          for formula in llvm@18 llvm@20 llvm@21 llvm@19; do
+            candidate="$(brew --prefix "$formula" 2>/dev/null || true)"
+            if [ -n "$candidate" ]; then
+              echo "LLVM candidate $formula at $candidate: $(for tool in clang lld-link llvm-objcopy llvm-config; do [ -x "$candidate/bin/$tool" ] && printf '%s ' "$tool"; done)"
+            else
+              echo "LLVM candidate $formula: not installed"
+            fi
+          done
+          LLVM_FORMULA=""
+          LLVM_PREFIX=""
+          for formula in llvm@18 llvm@20 llvm@21 llvm@19; do
+            candidate="$(brew --prefix "$formula" 2>/dev/null || true)"
+            if [ -n "$candidate" ] \
+               && [ -x "$candidate/bin/clang" ] \
+               && [ -x "$candidate/bin/lld-link" ] \
+               && [ -x "$candidate/bin/llvm-objcopy" ] \
+               && [ -x "$candidate/bin/llvm-config" ]; then
+              LLVM_FORMULA="$formula"
+              LLVM_PREFIX="$candidate"
+              break
+            fi
+          done
+          test -n "$LLVM_PREFIX"
+          echo "Using Homebrew $LLVM_FORMULA from $LLVM_PREFIX"
           test -x "$LLVM_PREFIX/bin/clang"
           test -x "$LLVM_PREFIX/bin/lld-link"
           test -x "$LLVM_PREFIX/bin/llvm-objcopy"
