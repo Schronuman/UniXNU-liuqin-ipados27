@@ -56,8 +56,19 @@ static bool rootEntryUsed (const uint8_t *entry)
   return used != 0;
 }
 
-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
-// manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
+// Find the partition named by native-ufs-partition (default "userdata") in LUN 0's primary GPT
+// (4096-byte sectors), then read the manifest at its first block. Read-only. Returns false
+// only if the GPT itself is unusable.
+static const char *rootPartitionName (char *buf, size_t capacity)
+{
+  if (buf && capacity) {
+    buf[0] = 0;
+    if (PE_parse_boot_argn ("native-ufs-partition", buf, static_cast<int> (capacity)) && buf[0])
+      return buf;
+  }
+  return "userdata";
+}
+
 static bool findRootLayout (RootLayout *layout, const char **why)
 {
   gRootDiagnostic.stage = "GPT header";
@@ -105,7 +116,13 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     *why = "GPT entries CRC";
     return false;
   }
-  static const char wanted[] = "userdata";
+  char partBuf[36];
+  const char *wanted = rootPartitionName (partBuf, sizeof (partBuf));
+  const size_t wantedLen = strlen (wanted);
+  if (!wantedLen || wantedLen > 36) {
+    *why = "GPT partition name";
+    return false;
+  }
   bool found = false;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
@@ -123,15 +140,18 @@ static bool findRootLayout (RootLayout *layout, const char **why)
       }
     }
     bool match = true;
-    for (unsigned c = 0; c < sizeof (wanted); c++) {
+    for (size_t c = 0; c < wantedLen; c++) {
       if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
         match = false;
         break;
       }
     }
+    if (match && wantedLen < 36 && (entry[56 + 2 * wantedLen] != 0 || entry[57 + 2 * wantedLen] != 0)) {
+      match = false;
+    }
     if (match) {
       if (found) {
-        *why = "duplicate userdata partition";
+        *why = "duplicate root partition";
         return false;
       }
       layout->userdataFirst = le64 (entry + 32);
@@ -140,7 +160,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     }
   }
   if (!found || layout->userdataLast < layout->userdataFirst) {
-    *why = "no userdata partition";
+    *why = "no matching partition";
     return false;
   }
   gRootDiagnostic.first = layout->userdataFirst;
