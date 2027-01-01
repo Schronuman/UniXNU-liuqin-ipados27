@@ -226,7 +226,7 @@ kernel_args = [
   "gpu-power=9",
   "gpu-metal=1",
   "gpu-dcvs=1",
-  "gpu-dcvs-min=4",
+  "gpu-dcvs-min=1",
   "thermal=1",
   "thermal-level=1",
   "fb-gpu=1",
@@ -236,7 +236,7 @@ kernel_args = [
   "gpu-addon=1",
   "appsync=1",
   "ci-mps=0",
-  "build-tag=liuqin-b95",
+  "build-tag=liuqin-b96",
   "usb=1",
   "adsp=2",
   "battery=1",
@@ -256,7 +256,7 @@ kernel_args = [
 ]
 
 [payload.runtime]
-tool = "scripts/build-boot-runtime.py"
+tool = "scripts/build-liuqin-runtime.py"
 target = "ios27"
 build = "24A446"
 gpu_backend = "native"
@@ -265,6 +265,7 @@ skip_setup = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
 wallpapers = ["ipados27", "ipados27-floating"]
 appsync = true
+apple_auth_compat = false
 audio_tool = "scripts/build-sheng-audio-hal.py"
 audio_target = "arm64e-apple-ios27.0"
 bluetooth_tool = "scripts/build-bluetooth-userspace.py"
