@@ -1,0 +1,313 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12484,6 +12484,8 @@
+     uint8_t _gpuRotMode;               // 1=90, 2=180, 3=270 when backed by GPU-rotated IOSurface
+     BOOL _gpuRotLogicalInitialized;    // YES once _res has been initialized (reverse-blit from _gpuRotPhysView or full overwrite/clear)
+     uint32_t _diagGpuRotInitBlits;     // Count of inverse-rotation phys->logical init blits emitted for this wrapper
++    NMV2Texture *_gpuRotDstTex;        // Read-only physical-orientation view over _gpuRotPhysView (landscape dst_tex)
++    std::atomic<bool> _gpuRotPendingWriteback; // YES while logical _res has writes not yet rotated into _gpuRotPhysView
+     NMV2IoSurfaceShadowRoot *_iosurfaceShadowRoot; // #510: non-nil when plane 0 is 64B-pitched shadow BO
+     NMV2IoSurfaceShadowRoot *_plane1ShadowRoot;    // #510: non-nil when bi-planar plane 1 is shadow BO
+     BOOL _ownsShadowRootRef; // YES only on top-level wrapper; NO on child views (parent keeps root alive)
+@@ -14628,6 +14630,7 @@
+ - (NSMutableDictionary *)userDictionary;
+ - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
+ - (BOOL)_sealCurrentBatchSegment;
++- (BOOL)_flushGpuRotWriteback:(NMV2Texture *)rotRoot;
+ - (void)_emitPendingGpuRotPresents;
+ - (BOOL)_recordCommandAccesses:(const std::vector<NMV2CmdPhysAccess> &)accesses
+                     allowSplit:(BOOL)allowSplit
+@@ -15246,6 +15249,23 @@
+     return nil;
+ }
+ 
++// QuartzCore samples rotated (rot=1/3) framebuffer textures with a 90-degree UV transform
++// that expects physical-orientation pixels, exactly like the legacy AdrenoMetal bridge did.
++// The GPU-rotated wrapper's logical _res BO holds landscape-orientation pixels, so shader
++// reads must bind the physical dst_tex view (the same contract as commit 0cbd3f6's
++// shadow_tex -> dst_tex swap in LiuqinSensorsHID.c). Returns `tex` unchanged when the
++// texture is not GPU-rotated or has no dst_tex view.
++static inline NMV2Texture *nm_v2_texture_gpu_rot_dst_tex(__unsafe_unretained NMV2Texture *tex) {
++    if (!tex) return nil;
++    if (__builtin_expect(tex->_gpuRotMode != 0u || tex->_parentTexture != nil, 0)) {
++        NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(tex);
++        if (rotRoot && rotRoot->_gpuRotDstTex != nil) {
++            return rotRoot->_gpuRotDstTex;
++        }
++    }
++    return tex;
++}
++
+ #if NM_V2_HAS_AIR_COMPILER
+ static uint8_t nm_v2_query_ycbcr_matrix(IOSurfaceRef iosurface, size_t width, size_t height) {
+     if (iosurface) {
+@@ -15608,6 +15628,7 @@
+     if (isWrite) {
+         NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(tex);
+         if (rotRoot) {
++            rotRoot->_gpuRotPendingWriteback.store(true, std::memory_order_release);
+             out.push_back(NMV2CmdPhysAccess{nil, NMV2PhysRange{}, NmV2ResourceInfo{}, YES, NO, rotRoot});
+             return;
+         }
+@@ -25375,6 +25396,9 @@
+     if (__builtin_expect(nt->_ycbcrSourceTex != nil, 0)) {
+         nm_v2_refresh_ycbcr_rgb_texture(nt, nil);
+     }
++    if (nt->_desc && (nt->_desc.usage & MTLTextureUsageShaderWrite) == 0) {
++        nt = nm_v2_texture_gpu_rot_dst_tex(nt);
++    }
+     if (nt->_parentTexture) {
+         NMV2Texture *baseTex = nt;
+         while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
+@@ -30870,6 +30894,58 @@
+         }
+     }
+ }
++// Rotate the logical landscape BO into the physical-orientation IOSurface view as soon as a
++// render pass (or compute encoder) that wrote the rotated target ends, mirroring commit
++// 0cbd3f6's endEncoding rotate dispatch. Shader reads of the rotated texture bind dst_tex
++// (the physical-orientation view) and the display present scans out _gpuRotPhysView, so both
++// observe up-to-date pixels without waiting for commit-time writeback.
++- (BOOL)_flushGpuRotWriteback:(NMV2Texture *)rotRoot {
++    if (!rotRoot || !_batch || rotRoot->_gpuRotMode == 0u ||
++        rotRoot->_gpuRotPhysView.token_id == 0ULL || rotRoot->_res.token_id == 0ULL ||
++        !rotRoot->_gpuRotLogicalInitialized ||
++        !rotRoot->_gpuRotPendingWriteback.load(std::memory_order_acquire)) {
++        return YES;
++    }
++    if (rotRoot->_gpuRotPhysRange.byteExtent > 0ULL) {
++        std::vector<NMV2CmdPhysAccess> wbAcc;
++        wbAcc.push_back(NMV2CmdPhysAccess{
++            nil, rotRoot->_gpuRotPhysRange, rotRoot->_gpuRotPhysView, YES});
++        if (![self _recordCommandAccesses:wbAcc allowSplit:YES outDidSplit:nullptr]) {
++            return NO;
++        }
++    }
++    nm_v2_cb_retain_fast(self, rotRoot);
++    int32_t rc = nm_v2_batch_barrier(_batch, 1u, 1u);
++    if (rc == NM_V2_OK) {
++        rc = nm_v2_batch_blit_copy_texture_rotated(
++            _batch,
++            rotRoot->_res.token_id,
++            rotRoot->_res.token_generation,
++            rotRoot->_res.token_kind,
++            rotRoot->_res.token_flags,
++            rotRoot->_gpuRotPhysView.token_id,
++            rotRoot->_gpuRotPhysView.token_generation,
++            rotRoot->_gpuRotPhysView.token_kind,
++            rotRoot->_gpuRotPhysView.token_flags,
++            (uint32_t)rotRoot->_desc.width,
++            (uint32_t)rotRoot->_desc.height,
++            rotRoot->_gpuRotMode);
++    }
++    if (rc == NM_V2_OK) {
++        rc = nm_v2_batch_barrier(_batch, 1u, 1u);
++    }
++    if (rc != NM_V2_OK) {
++        NMV2_LOCK(self) {
++            if (!_error) {
++                _error = nm_make_error(rc, @"GPU A2D rotation writeback blit failed");
++            }
++        }
++        return NO;
++    }
++    rotRoot->_gpuRotPendingWriteback.store(false, std::memory_order_release);
++    _hasGpuCommands = YES;
++    return YES;
++}
+ - (void)_emitPendingGpuRotPresents {
+     NSArray<NMV2Texture *> *rotTextures = nil;
+     NMV2_LOCK(self) {
+@@ -30891,26 +30967,31 @@
+                     return;
+                 }
+             }
+-            const int32_t rotRc = nm_v2_batch_blit_copy_texture_rotated(
+-                _batch,
+-                nmTex->_res.token_id,
+-                nmTex->_res.token_generation,
+-                nmTex->_res.token_kind,
+-                nmTex->_res.token_flags,
+-                nmTex->_gpuRotPhysView.token_id,
+-                nmTex->_gpuRotPhysView.token_generation,
+-                nmTex->_gpuRotPhysView.token_kind,
+-                nmTex->_gpuRotPhysView.token_flags,
+-                (uint32_t)nmTex->_desc.width,
+-                (uint32_t)nmTex->_desc.height,
+-                nmTex->_gpuRotMode);
+-            if (rotRc != NM_V2_OK) {
+-                NMV2_LOCK(self) {
+-                    if (!_error) {
+-                        _error = nm_make_error(rotRc, @"presentDrawable GPU A2D rotation blit failed");
++            // EndEncoding writeback already published the physical view for render-pass writes;
++            // only fall back to a commit-time blit when writes are still pending (compute/blit).
++            if (nmTex->_gpuRotPendingWriteback.load(std::memory_order_acquire)) {
++                const int32_t rotRc = nm_v2_batch_blit_copy_texture_rotated(
++                    _batch,
++                    nmTex->_res.token_id,
++                    nmTex->_res.token_generation,
++                    nmTex->_res.token_kind,
++                    nmTex->_res.token_flags,
++                    nmTex->_gpuRotPhysView.token_id,
++                    nmTex->_gpuRotPhysView.token_generation,
++                    nmTex->_gpuRotPhysView.token_kind,
++                    nmTex->_gpuRotPhysView.token_flags,
++                    (uint32_t)nmTex->_desc.width,
++                    (uint32_t)nmTex->_desc.height,
++                    nmTex->_gpuRotMode);
++                if (rotRc != NM_V2_OK) {
++                    NMV2_LOCK(self) {
++                        if (!_error) {
++                            _error = nm_make_error(rotRc, @"presentDrawable GPU A2D rotation blit failed");
++                        }
+                     }
++                    return;
+                 }
+-                return;
++                nmTex->_gpuRotPendingWriteback.store(false, std::memory_order_release);
+             }
+         } else if (nmTex->_gpuRotPhysRange.byteExtent > 0ULL) {
+             std::vector<NMV2CmdPhysAccess> presentAcc;
+@@ -37527,6 +37608,16 @@
+     if (_dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _cmdBuf && _cmdBuf->_batch) {
+         (void)nm_v2_batch_set_compute_concurrent(_cmdBuf->_batch, 0u);
+     }
++    if (_cmdBuf && _cmdBuf->_batch) {
++        for (uint32_t i = 0; i < kNMV2MaxTextureSlots; ++i) {
++            NMV2Texture *t = _boundTextures[i];
++            if (!t) continue;
++            NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(t);
++            if (rotRoot && rotRoot->_gpuRotPendingWriteback.load(std::memory_order_acquire)) {
++                (void)[_cmdBuf _flushGpuRotWriteback:rotRoot];
++            }
++        }
++    }
+     for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+         _boundTransientBuffers[i] = nil;
+     }
+@@ -37887,6 +37978,11 @@
+     if (__builtin_expect(t->_ycbcrSourceTex != nil, 0)) {
+         nm_v2_refresh_ycbcr_rgb_texture(t, _cmdBuf);
+     }
++    // Storage-texture writes keep the logical BO; read-only binds sample the rotated
++    // physical dst_tex view so QuartzCore's 90-degree UV transform cancels to upright pixels.
++    if (t->_desc && (t->_desc.usage & MTLTextureUsageShaderWrite) == 0) {
++        t = nm_v2_texture_gpu_rot_dst_tex(t);
++    }
+     if (NMV2Texture *tRotRoot = nm_v2_texture_gpu_rot_root(t)) {
+         if (!tRotRoot->_gpuRotLogicalInitialized &&
+             !nm_v2_init_gpu_rot_logical_from_phys(_cmdBuf, tRotRoot)) {
+@@ -40457,6 +40553,7 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    t = nm_v2_texture_gpu_rot_dst_tex(t);
+     if (__builtin_expect(t->_hasIosurfaceBacking, 0) && _cmdBuf) {
+         [_cmdBuf _recordLinearAnchorUse:t];
+     }
+@@ -40683,6 +40780,7 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    t = nm_v2_texture_gpu_rot_dst_tex(t);
+     if (__builtin_expect(t->_hasIosurfaceBacking, 0) && _cmdBuf) {
+         [_cmdBuf _recordLinearAnchorUse:t];
+     }
+@@ -43015,6 +43113,29 @@
+         _cmdBuf->_inRenderPass = NO;
+         [_cmdBuf _endActiveRenderEncoder];
+     }
++    if (_cmdBuf && _cmdBuf->_batch) {
++        // GPU-rotated (landscape) render targets: publish the rotated physical image as soon
++        // as this pass ends so later encoders sampling dst_tex (or the display present) read
++        // fresh pixels instead of a previous frame.
++        NMV2Texture *seenRoots[10] = {};
++        uint32_t seenCount = 0u;
++        auto flushRoot = [&](NMV2Texture *att) {
++            if (!att) return;
++            NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(att);
++            if (!rotRoot) return;
++            for (uint32_t s = 0u; s < seenCount; ++s) {
++                if (seenRoots[s] == rotRoot) return;
++            }
++            if (seenCount < 10u) seenRoots[seenCount++] = rotRoot;
++            (void)[_cmdBuf _flushGpuRotWriteback:rotRoot];
++        };
++        for (int i = 0; i < 8; ++i) {
++            flushRoot(_colorAttachments[i]);
++            flushRoot(_resolveAttachments[i]);
++        }
++        flushRoot(_depthAttachment);
++        flushRoot(_stencilAttachment);
++    }
+     const uint32_t pendingCopyCount = _singleSampleResolveCount;
+     _singleSampleResolveCount = 0u;
+     if (pendingCopyCount > 0u && _cmdBuf && _cmdBuf->_batch) {
+@@ -47751,6 +47872,66 @@
+                         tex->_layout = NM_LAYOUT_LINEAR;
+                         tex->_gpuReadOnly = NO;
+                         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++                        // Landscape shader-read view (dst_tex): QuartzCore samples rot=1/3
++                        // framebuffers with a 90-degree UV transform that expects the
++                        // physical-orientation pixels this writeback produces, so shader reads
++                        // bind a read-only texture wrapping the physical IOSurface view.
++                        {
++                            int32_t dstRootRc = NM_V2_OK;
++                            NMV2IoSurfaceRoot *dstRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
++                                                                                 iosurface:iosurface
++                                                                           pageAlignedBase:pageAlignedBase
++                                                                             totalPinBytes:totalPinBytes
++                                                                               iosurfaceId:surfId
++                                                                               pixelFormat:fmt
++                                                                                     width:(uint32_t)planeWidth
++                                                                                    height:(uint32_t)planeHeight
++                                                                               strideBytes:(uint32_t)bpr
++                                                                           wantGpuReadOnly:NO
++                                                                                     outRc:&dstRootRc
++                                                                          outAliasConflict:nullptr];
++                            if (dstRoot && dstRoot == root) {
++                                NmV2ResourceInfo dstView{};
++                                const int32_t dstVrc = nm_v2_resource_create_view(
++                                    st->_dev, dstRoot->_res.token_id, dstRoot->_res.token_generation,
++                                    dstRoot->_res.token_kind, dstRoot->_res.token_flags,
++                                    NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
++                                    fmt, (uint32_t)planeWidth, (uint32_t)planeHeight,
++                                    (uint32_t)bpr, &dstView);
++                                if (dstVrc == NM_V2_OK && dstView.token_id != 0 && dstView.gpu_va != 0ULL) {
++                                    MTLTextureDescriptor *dstDesc = [desc copy];
++                                    dstDesc.width = planeWidth;
++                                    dstDesc.height = planeHeight;
++                                    dstDesc.usage = MTLTextureUsageShaderRead;
++                                    SEL dstRotSel = sel_registerName("setRotation:");
++                                    if ([dstDesc respondsToSelector:dstRotSel]) {
++                                        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(dstDesc, dstRotSel, (NSUInteger)0);
++                                    }
++                                    NMV2Texture *dstTex = [[NMV2Texture alloc] init];
++                                    dstTex->_device = (id<MTLDevice>)self;
++                                    dstTex->_backendBox = st->_backendBox;
++                                    dstTex->_res = dstView;
++                                    dstTex->_iosurfaceRoot = dstRoot;
++                                    dstRoot = nil;
++                                    dstTex->_physRange = p0PhysRange;
++                                    dstTex->_desc = dstDesc;
++                                    dstTex->_hwSampleCount = 1u;
++                                    dstTex->_nmPixelFormat = fmt;
++                                    dstTex->_layout = NM_LAYOUT_LINEAR;
++                                    dstTex->_bytesPerRow = bpr;
++                                    dstTex->_bytesPerImage = viewBytes;
++                                    dstTex->_rotation = 0;
++                                    dstTex->_hasIosurfaceBacking = YES;
++                                    CFRetain(iosurface);
++                                    dstTex->_iosurface = iosurface;
++                                    memcpy(dstTex->_swizzle, tex->_swizzle, sizeof(dstTex->_swizzle));
++                                    tex->_gpuRotDstTex = dstTex;
++                                }
++                            }
++                            if (dstRoot) {
++                                [st _releaseIoSurfaceRoot:dstRoot];
++                            }
++                        }
+                         return tex;
+                     }
+                     nm_v2_resource_destroy(st->_dev, physView.token_id, physView.token_generation,
