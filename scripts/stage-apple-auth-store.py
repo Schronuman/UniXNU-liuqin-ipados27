@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Build and stage UniXNU-AppleAuthStore (libunixnu_apple_auth_store.dylib,
 unixnu-anisetted, merged xpc/launchd.plist, and trustcache CDHashes) into an
-existing NGPUADD2 gpuaddon.bin and owner-trust.bundle."""
+existing NGPUADD2 gpuaddon.bin and owner-trust.bundle.
+
+The AppleAuthStore CDHashes are merged into the bundle's first module (module 0),
+the only module the kernel's load_static_trust_cache() loads as kTCTypeStatic.
+AMFI's ad-hoc trust-cache fast path queries the static trust cache first, so a
+CDHash in module 0 is found before the appended engineering-module fallback."""
 import argparse
 import json
 import plistlib
@@ -15,6 +20,79 @@ from pathlib import Path
 
 DEVICE_ROOT = Path(__file__).resolve().parents[1]
 AAS_ROOT = DEVICE_ROOT / 'apple-auth-store'
+
+
+def parse_trust_bundle(data: bytes) -> list[bytearray]:
+    """Split a trust bundle (bundle-ipsw-trust.py layout) into its version-2 modules."""
+    if len(data) < 8:
+        raise SystemExit('trust bundle too small')
+    count, = struct.unpack_from('<I', data, 0)
+    if not 0 < count <= 128 or count > (len(data) - 4) // 4:
+        raise SystemExit('trust bundle has an invalid module count')
+    starts = list(struct.unpack_from(f'<{count}I', data, 4))
+    ends = starts[1:] + [len(data)]
+    modules = []
+    for index, (start, end) in enumerate(zip(starts, ends)):
+        if start < 4 + count * 4 or start & 3 or end > len(data) or end < start or end - start < 24:
+            raise SystemExit(f'trust bundle module {index} has invalid bounds')
+        version, _uuid, entries = struct.unpack_from('<I16sI', data, start)
+        if version != 2 or end - start != 24 + entries * 24:
+            raise SystemExit(f'trust bundle module {index} is not an exact version-2 module')
+        modules.append(bytearray(data[start:end]))
+    return modules
+
+
+def validate_trust_bundle(data: bytes) -> None:
+    """Mirror DarwinBoot's ValidTrustCaches() so a bundle the loader refuses never ships."""
+    modules = parse_trust_bundle(data)
+    for index, module in enumerate(modules):
+        entries, = struct.unpack_from('<I', module, 20)
+        previous = None
+        for entry in range(entries):
+            at = 24 + entry * 24
+            cdhash = bytes(module[at:at + 20])
+            if not 1 <= module[at + 20] <= 4:
+                raise SystemExit(f'trust bundle module {index} entry {entry} has an invalid hash type')
+            if previous is not None and previous >= cdhash:
+                raise SystemExit(f'trust bundle module {index} is not sorted by CDHash')
+            previous = cdhash
+
+
+def merge_cdhashes_into_static_module(data: bytes, cdhashes: list[str]) -> bytes:
+    """Merge CDHashes into module 0 (kTCTypeStatic) instead of appending a module.
+
+    load_static_trust_cache() loads only the first bundle module as kTCTypeStatic
+    (CONFIG_SECOND_STATIC_TRUST_CACHE is not enabled); every later module becomes
+    kTCTypeEngineering. The original module 0 bytes (version, UUID and all
+    entries) are preserved; new entries use hashType 2, flags 0 and constraint
+    category 0, exactly like trust-append-module.py, and are inserted in the
+    strictly ascending CDHash order the loader's binary search requires.
+    """
+    modules = parse_trust_bundle(data)
+    static = modules[0]
+    entries, = struct.unpack_from('<I', static, 20)
+    table = {}
+    for entry in range(entries):
+        at = 24 + entry * 24
+        table[bytes(static[at:at + 20])] = bytes(static[at + 20:at + 24])
+    for cdhash in cdhashes:
+        raw = bytes.fromhex(cdhash)
+        if len(raw) != 20:
+            raise SystemExit(f'invalid CDHash: {cdhash}')
+        table.setdefault(raw, bytes([2, 0, 0, 0]))
+    ordered = sorted(table)
+    module = struct.pack('<I16sI', 2, bytes(static[4:20]), len(ordered)) + b''.join(
+        h + table[h] for h in ordered)
+    modules[0] = bytearray(module)
+    count = len(modules)
+    cursor = 4 + 4 * count
+    starts = []
+    for module_bytes in modules:
+        starts.append(cursor)
+        cursor += len(module_bytes)
+    bundle = struct.pack(f'<{count + 1}I', count, *starts) + b''.join(bytes(m) for m in modules)
+    validate_trust_bundle(bundle)
+    return bundle
 
 
 def cdhash_of(path: Path, detached: Path | None = None) -> str:
@@ -250,11 +328,12 @@ def main() -> None:
         *addon_pairs,
     ], check=True)
 
-    subprocess.run([
-        sys.executable, str(unixnu / 'scripts/trust-append-module.py'),
-        str(in_trust), str(out_trust),
-        *cdhashes,
-    ], check=True)
+    # Merge the CDHashes into the kernel's static trust-cache module (module 0)
+    # rather than appending a new engineering module: module 0 is the module
+    # load_static_trust_cache() always loads as kTCTypeStatic, and AMFI's
+    # ad-hoc signature fast path queries the static trust cache first.
+    out_trust.write_bytes(merge_cdhashes_into_static_module(in_trust.read_bytes(), cdhashes))
+    print(f'Merged {len(cdhashes)} CDHashes into the static trust cache module: {out_trust}')
 
     report = {
         'target': args.target,
