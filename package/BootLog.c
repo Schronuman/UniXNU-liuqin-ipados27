@@ -122,6 +122,7 @@ extern volatile uint32_t native_bluetooth_processes[4] __attribute__((weak_impor
 extern volatile uint64_t native_bluetooth_ibs[8] __attribute__((weak_import));
 extern volatile uint32_t native_bluetooth_discovery[18] __attribute__((weak_import));
 extern size_t sheng_bluetooth_hci_dump(char *, size_t, uint64_t *) __attribute__((weak_import));
+extern volatile uint32_t native_camera_stats[24] __attribute__((weak_import));
 
 /* SHLOG001 v5 on-disk layout (matches UniXNU-sheng/scripts/read-sheng-log.py). */
 enum {
@@ -653,6 +654,15 @@ static size_t compose_slot(char *out, size_t cap, uint32_t slot, unsigned now, c
                      d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17]);
             at = put_line(out, at, cap, row);
         }
+    }
+
+    if (&native_camera_stats && native_camera_stats[0]) {
+        const volatile uint32_t *cs = native_camera_stats;
+        snprintf(row, sizeof row,
+                 "[cam] st=%d fl=0x%x id=0x%x err=0x%x cci=%x/%x/%u/%u gdsc=%x/%x gcc=%x/%x br=%x/%x ld=%x votes=%x/%x ms=%u",
+                 (int32_t)cs[0], cs[1], cs[2], cs[3], cs[4], cs[5], cs[6], cs[7], cs[8], cs[9],
+                 cs[10], cs[11], cs[12], cs[13], cs[14], cs[15], cs[18], cs[16]);
+        at = put_line(out, at, cap, row);
     }
 
     if (&native_iokit_busy_text && native_iokit_busy_text[0][0]) {

@@ -539,6 +539,7 @@ extern void sheng_adsp_probe(void);
 extern void sheng_slpi_probe(void) __attribute__((weak_import));
 extern void sheng_battery_probe(void);
 extern void sheng_audio_probe(void);
+extern "C" void liuqin_camera_probe(void);
 extern "C" void sheng_software_aes_probe(void) __attribute__((weak_import));
 extern void liuqin_adreno_start_optional(void);
 extern void liuqin_wifi_start_optional(void) __attribute__((weak_import));
@@ -684,6 +685,7 @@ void native_legacy_display_late_probe(void) {
     if (sheng_slpi_probe) sheng_slpi_probe();
     sheng_battery_probe();
     sheng_audio_probe();
+    liuqin_camera_probe();
     liuqin_adreno_start_optional();
     if (liuqin_wifi_start_optional) liuqin_wifi_start_optional();
     if (sheng_bluetooth_probe) sheng_bluetooth_probe();
