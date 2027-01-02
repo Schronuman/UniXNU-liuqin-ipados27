@@ -7,10 +7,10 @@ diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  
 +	/* Liuqin SLPI sensors HID bridge: inject LiuqinSensorsHID.dylib into backboardd
 +	 * so live SLPI accel / orientation / ALS stream into CoreMotion & IOHIDEventSystem.
-+	 * Opt-in: liuqin-sensors-hid=1 (default off). */
++	 * Opt-out: liuqin-sensors-hid=0. */
 +	if (imgp->ip_ndp != NULL && imgp->ip_ndp->ni_cnd.cn_nameptr != NULL) {
 +		const char *lq_sname = imgp->ip_ndp->ni_cnd.cn_nameptr;
-+		uint32_t lq_shid = 0;
++		uint32_t lq_shid = 1;
 +		PE_parse_boot_argn("liuqin-sensors-hid", &lq_shid, sizeof(lq_shid));
 +		if (lq_shid != 0 && strcmp(lq_sname, "backboardd") == 0) {
 +			static const char lq_sinj[] = "DYLD_INSERT_LIBRARIES=/usr/lib/LiuqinSensorsHID.dylib";
@@ -50,7 +50,7 @@ diff -ruN a/security/mac_base.c b/security/mac_base.c
  	}
 +	if (uap->call == 0x5a && strcmp(target, "AMFI") == 0) {
 +		const char *lq_spname = proc_best_name(p);
-+		uint32_t lq_shid = 0;
++		uint32_t lq_shid = 1;
 +		PE_parse_boot_argn("liuqin-sensors-hid", &lq_shid, sizeof(lq_shid));
 +		if (lq_shid != 0 && lq_spname != NULL && strcmp(lq_spname, "backboardd") == 0 && error == 0) {
 +			struct {
