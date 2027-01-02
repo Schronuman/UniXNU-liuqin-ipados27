@@ -232,6 +232,18 @@ def main() -> None:
     ], check=True)
     daemon_cdhash = cdhash_of(daemon)
 
+    # Also stage a CDHash-versioned path and launch it from launchd.plist:
+    # persistent Data volumes (/private/var/ngpu on the darwin partition) can
+    # retain an older /private/var/ngpu/apple-auth-store/libexec/unixnu-anisetted
+    # that native_gpu_addon_install does not overwrite, causing AMFI to reject
+    # the stale binary's CDHash with "unsuitable CT policy 0". A versioned path
+    # is always newly created with the current binary while the original name
+    # remains present for native_gpu_addon_mount()'s probe check.
+    daemon_versioned_name = f'unixnu-anisetted-{daemon_cdhash[:8]}'
+    daemon_versioned = libexec_dir / daemon_versioned_name
+    shutil.copy2(daemon, daemon_versioned)
+    daemon_versioned.chmod(0o755)
+
     sapd_bin = libexec_dir / 'unixnu-sapd'
     subprocess.run([
         sys.executable, str(AAS_ROOT / 'sapd/scripts/build-sapd.py'),
@@ -267,7 +279,11 @@ def main() -> None:
         merged = plistlib.loads(raw_launchd)
         launch_daemons = merged.setdefault('LaunchDaemons', {})
         job_plist = AAS_ROOT / 'anisetted/org.unixnu.anisetted.plist'
-        launch_daemons['/System/Library/LaunchDaemons/org.unixnu.anisetted.plist'] = plistlib.loads(job_plist.read_bytes())
+        ani_job = plistlib.loads(job_plist.read_bytes())
+        ani_args = ani_job.get('ProgramArguments')
+        if isinstance(ani_args, list) and ani_args and ani_args[0] == '/usr/libexec/unixnu-anisetted':
+            ani_args[0] = f'/usr/libexec/{daemon_versioned_name}'
+        launch_daemons['/System/Library/LaunchDaemons/org.unixnu.anisetted.plist'] = ani_job
         sapd_plist = AAS_ROOT / 'sapd/org.unixnu.sapd.plist'
         launch_daemons['/System/Library/LaunchDaemons/org.unixnu.sapd.plist'] = plistlib.loads(sapd_plist.read_bytes())
         # Match UniXNU-sheng/skip-setup: Metal IconRendering + CPU CoreImage avoids transparent 56 px Settings icons.
@@ -346,6 +362,7 @@ def main() -> None:
             'unixnu-sapd': sapd_cdhash,
             **({'xpc/launchd.plist': launchd_cdhash} if launchd_cdhash else {}),
         },
+        'anisetted_exec': f'/usr/libexec/{daemon_versioned_name}',
         'out_addon': str(out_addon),
         'out_trust': str(out_trust),
     }
