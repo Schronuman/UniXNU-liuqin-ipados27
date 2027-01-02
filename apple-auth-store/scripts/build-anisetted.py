@@ -265,7 +265,8 @@ def main() -> None:
 
     src = ani_dir / 'unixnu_anisetted.mm'
     fpdec_src = ani_dir / 'fpdec.c'
-    for p in (src, fpdec_src):
+    fp_enroll_src = ani_dir / 'redwood_fp_enroll.cpp'
+    for p in (src, fpdec_src, fp_enroll_src):
         if not p.is_file():
             raise SystemExit(f'Missing {p}')
 
@@ -277,6 +278,7 @@ def main() -> None:
     out = args.output.expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     fpdec_obj = out.parent / 'fpdec.o'
+    fp_enroll_obj = out.parent / 'redwood_fp_enroll.o'
     subprocess.run([
         'xcrun', 'clang',
         '-target', args.target,
@@ -292,18 +294,30 @@ def main() -> None:
         'xcrun', 'clang++',
         '-target', args.target,
         '-isysroot', sdk,
+        '-std=c++20', '-O2', '-g0',
+        '-Wall', '-Wextra', '-Wno-unused-function',
+        f'-I{ani_dir}',
+        f'-I{mbed_inc}',
+        '-c', str(fp_enroll_src),
+        '-o', str(fp_enroll_obj),
+    ], check=True)
+    subprocess.run([
+        'xcrun', 'clang++',
+        '-target', args.target,
+        '-isysroot', sdk,
         '-std=c++20', '-O2', '-g0', '-fobjc-arc',
         '-Wall', '-Wextra', '-Wno-unused-function', '-Wno-deprecated-declarations',
         '-DAPPLE_AUTH_STATIC_DEFINE',
         f'-I{ani_dir}',
         f'-I{aa_inc}',
         f'-I{mbed_inc}',
-        str(src), str(fpdec_obj), str(aa_lib), str(mbed_lib),
+        str(src), str(fpdec_obj), str(fp_enroll_obj), str(aa_lib), str(mbed_lib),
         '-framework', 'Foundation',
         '-framework', 'Security',
         '-o', str(out),
     ], check=True)
     fpdec_obj.unlink(missing_ok=True)
+    fp_enroll_obj.unlink(missing_ok=True)
     out.chmod(0o755)
 
     if args.sign:

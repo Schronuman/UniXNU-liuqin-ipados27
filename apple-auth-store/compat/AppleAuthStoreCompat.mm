@@ -12509,6 +12509,133 @@ rw_dd_collect_safe_key_csv(NSArray *keys, bool (*filter_fn)(const char *))
 	return (buf[0] != '\0') ? [NSString stringWithUTF8String:buf] : nil;
 }
 
+static bool
+rw_fp_dsid_set_contains(const uint64_t *slots, size_t cap, uint64_t dsid)
+{
+	if (slots == NULL || cap == 0u || dsid == 0ULL) return false;
+	for (size_t i = 0u; i < cap; i++) {
+		if (slots[i] == dsid) return true;
+	}
+	return false;
+}
+
+static bool
+rw_fp_dsid_set_add(uint64_t *slots, size_t cap, uint64_t dsid)
+{
+	if (slots == NULL || cap == 0u || dsid == 0ULL) return false;
+	for (size_t i = 0u; i < cap; i++) {
+		if (slots[i] == dsid) return true;
+	}
+	for (size_t i = 0u; i < cap; i++) {
+		if (slots[i] == 0ULL) {
+			slots[i] = dsid;
+			return true;
+		}
+	}
+	for (size_t i = 1u; i < cap; i++) {
+		slots[i - 1u] = slots[i];
+	}
+	slots[cap - 1u] = dsid;
+	return true;
+}
+
+static bool
+rw_fp_should_auto_enroll_per_dsid(
+    bool is_appstored,
+    bool loopback,
+    uint64_t dsid,
+    bool has_xtoken,
+    const uint64_t *done_slots,
+    size_t done_cap,
+    uint64_t last_attempt_dsid,
+    int64_t now_ms,
+    int64_t last_attempt_ms)
+{
+	if (!is_appstored || !loopback || dsid == 0ULL || !has_xtoken) {
+		return false;
+	}
+	if (rw_fp_dsid_set_contains(done_slots, done_cap, dsid)) {
+		return false;
+	}
+	if (last_attempt_dsid == dsid && last_attempt_ms > 0LL &&
+	    now_ms >= last_attempt_ms && (now_ms - last_attempt_ms) < 120000LL) {
+		return false;
+	}
+	return true;
+}
+
+static pthread_mutex_t g_fp_enroll_trig_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_fp_enroll_done_dsids[8] = { 0ULL };
+static uint64_t g_fp_enroll_last_dsid = 0ULL;
+static int64_t  g_fp_enroll_last_ms = 0LL;
+
+static void
+rw_fp_maybe_trigger_auto_enroll(uint64_t dsid, NSString *xToken, NSString *buyHost, NSString *storefront)
+{
+	NSString *baseStr = rw_anisette_configured_url();
+	bool loopback = (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String));
+	bool has_tok = (xToken != nil && xToken.length > 0 && xToken.length <= 4096);
+	int64_t now_ms = rw_monotonic_ms();
+
+	pthread_mutex_lock(&g_fp_enroll_trig_mu);
+	bool go = rw_fp_should_auto_enroll_per_dsid(
+	    g_is_appstored, loopback, dsid, has_tok,
+	    g_fp_enroll_done_dsids, sizeof(g_fp_enroll_done_dsids) / sizeof(g_fp_enroll_done_dsids[0]),
+	    g_fp_enroll_last_dsid, now_ms, g_fp_enroll_last_ms);
+	if (go) {
+		g_fp_enroll_last_dsid = dsid;
+		g_fp_enroll_last_ms = now_ms;
+	}
+	pthread_mutex_unlock(&g_fp_enroll_trig_mu);
+	if (!go) {
+		return;
+	}
+
+	NSString *baseCopy = [baseStr copy];
+	NSString *tokCopy = [xToken copy];
+	NSString *sfCopy = (storefront != nil && storefront.length > 0) ? [storefront copy] : nil;
+	char podBuf[16] = "";
+	if (buyHost != nil && buyHost.UTF8String != NULL) {
+		rw_dd_extract_pod_tag(buyHost.UTF8String, podBuf, sizeof(podBuf));
+	}
+	NSString *podCopy = (podBuf[0] != '\0' && strcmp(podBuf, "none") != 0)
+	    ? [NSString stringWithUTF8String:podBuf] : nil;
+
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		@autoreleasepool {
+			char hostBuf[64] = "";
+			char pathBuf[512] = "";
+			uint16_t port = 6969u;
+			if (baseCopy != nil && rw_anisette_parse_http_endpoint(baseCopy.UTF8String, hostBuf, sizeof(hostBuf), &port, pathBuf, sizeof(pathBuf))) {
+				if (port == 0u) port = 6969u;
+			} else {
+				port = 6969u;
+			}
+			NSMutableDictionary *payload = [@{
+				@"dsid": @(dsid),
+				@"x_token": tokCopy,
+			} mutableCopy];
+			if (podCopy.length > 0) payload[@"pod"] = podCopy;
+			if (sfCopy.length > 0) payload[@"storefront"] = sfCopy;
+			NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+			if (body.length == 0) return;
+
+			long status = 0;
+			NSData *resp = rw_loopback_http_request(port, "/v1/fairplay/auto_enroll", @"POST",
+			    @{ @"Content-Type": @"application/json" }, body, 1000, 28000, 16384u, &status, NULL);
+			if (status == 200 || status == 409) {
+				pthread_mutex_lock(&g_fp_enroll_trig_mu);
+				(void)rw_fp_dsid_set_add(g_fp_enroll_done_dsids,
+				    sizeof(g_fp_enroll_done_dsids) / sizeof(g_fp_enroll_done_dsids[0]), dsid);
+				pthread_mutex_unlock(&g_fp_enroll_trig_mu);
+			}
+			rw_log("unixnu_auth[appstored]: zero-VM fp auto_enroll pod=%.12s http=%ld bytes=%lu\n",
+			    podCopy != nil ? podCopy.UTF8String : "default",
+			    status, (unsigned long)resp.length);
+		}
+	});
+}
+
 static void rw_dd_capture_buy_resp_diag(NSData *data, long httpStatus);
 
 static void
@@ -12689,9 +12816,16 @@ rw_dd_capture_request_headers(id req)
 		}
 	}
 	NSString *learnedReqSf = (g_dd_dsid != 0ULL && g_dd_storefront != nil) ? [g_dd_storefront copy] : nil;
+	uint64_t snapEnrollDsid = g_dd_dsid;
+	NSString *snapEnrollTok = (g_dd_buy_xtoken.length > 0) ? g_dd_buy_xtoken : g_dd_xtoken;
+	NSString *snapEnrollHost = g_dd_buy_host;
+	NSString *snapEnrollSf = g_dd_storefront;
 	pthread_mutex_unlock(&g_dd_cache_mu);
 	if (learnedReqSf != nil) {
 		rw_learn_storefront(learnedReqSf, true);
+	}
+	if (isBuyHost && snapEnrollDsid > 0ULL && snapEnrollTok.length > 0) {
+		rw_fp_maybe_trigger_auto_enroll(snapEnrollDsid, snapEnrollTok, snapEnrollHost, snapEnrollSf);
 	}
 }
 
@@ -13640,6 +13774,9 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 
 	const char *xtokSrc = "none";
 	NSString *secToken = rw_dd_resolve_secure_token(acct, cachedBuyXtok, cachedAnyXtok, &xtokSrc);
+	if (secToken.length > 0 && dsid > 0ULL) {
+		rw_fp_maybe_trigger_auto_enroll(dsid, secToken, cachedBuyHost, storefront);
+	}
 
 	NSString *adsid = cachedAdsid;
 	if (adsid.length == 0 && acct != nil && [acct respondsToSelector:sel_registerName("ams_altDSID")]) {
@@ -14392,6 +14529,9 @@ rw_dd_try_rescue_buy_http500(NSURL *u, id result, id error, void (^origDone)(id,
 
 	const char *xtokSrc = "none";
 	NSString *secToken = rw_dd_resolve_secure_token(acct, cachedBuyXtok, cachedAnyXtok, &xtokSrc);
+	if (secToken.length > 0 && dsid > 0ULL) {
+		rw_fp_maybe_trigger_auto_enroll(dsid, secToken, cachedBuyHost, storefront);
+	}
 
 	NSString *adsid = cachedAdsid;
 	if (adsid.length == 0 && acct != nil && [acct respondsToSelector:sel_registerName("ams_altDSID")]) {
